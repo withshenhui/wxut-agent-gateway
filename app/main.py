@@ -242,6 +242,12 @@ async def chat_completions(request: Request):
     if not stream:
         try:
             content, usage = await _run_agent(base_model, messages, tools)
+        except llm.ContextExceededError as e:
+            # 上下文超长：不返回上游 400 原文，给结构化业务错误 + 友好文案
+            return JSONResponse(status_code=400, content={
+                "error": {"message": e.message, "type": "invalid_request_error",
+                          "code": llm.CONTEXT_EXCEEDED_CODE}
+            })
         except Exception as e:
             logger.exception("chat_completions failed")
             content = f"（查询网关发生错误：{e}）"
@@ -271,6 +277,14 @@ async def chat_completions(request: Request):
                 async def on_text(chunk):
                     await q.put(_sse_packet({"id": cid0, "type": "text", "data": chunk}))
                 content, usage = await _run_agent_stream(base_model, messages, tools, on_tool=on_tool, on_text=on_text)
+            except llm.ContextExceededError as e:
+                # 上下文超长：发结构化 error 事件（前端渲染友好提示卡），不发 400 原文
+                logger.warning("[%s] context exceeded: %s", base_model, e.message)
+                await q.put(_sse_packet({"id": cid0, "type": "error",
+                                         "code": llm.CONTEXT_EXCEEDED_CODE, "message": e.message,
+                                         "data": {"code": llm.CONTEXT_EXCEEDED_CODE, "message": e.message}}))
+                content = ""
+                usage = {"prompt_tokens": 0, "completion_tokens": 0}
             except Exception as e:
                 logger.exception("stream chat failed")
                 content = f"（查询网关发生错误：{e}）"
