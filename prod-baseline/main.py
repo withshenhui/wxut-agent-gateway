@@ -314,30 +314,31 @@ async def chat_completions(request: Request):
         uid = int(uid) if uid is not None else None
     except (TypeError, ValueError):
         uid = None
-    quota_cfg = dbconfig.load_quota_config()
-    if uid is not None and quota_cfg["enabled"]:
-        limit = dbconfig.quota_limit_for(quota_cfg, claims.get("role", "user"))
-        used = 0
-        if limit >= 0:
-            try:
-                used = dbconfig.today_usage(uid)
-            except Exception as e:
-                logger.warning("quota check failed, fail-open: %s", e)
-        if limit >= 0 and used >= limit:
-            msg = "今日对话额度已用完，明日 0 点恢复，如需加急请联系管理员"
-            if not stream:
-                return JSONResponse(status_code=429, content={
-                    "error": {"code": "quota_exceeded", "message": msg, "type": "quota_error"}})
-            qid = f"chatcmpl-{uuid.uuid4().hex[:20]}"
+    # 预检 DB 调用入线程池（pymysql 同步建连/查询不阻塞事件循环）；整体 fail-open：任何异常→放行
+    try:
+        quota_cfg = await asyncio.to_thread(dbconfig.load_quota_config)
+        if uid is not None and quota_cfg["enabled"]:
+            limit = dbconfig.quota_limit_for(quota_cfg, claims.get("role", "user"))
+            used = 0
+            if limit >= 0:
+                used = await asyncio.to_thread(dbconfig.today_usage, uid)
+            if limit >= 0 and used >= limit:
+                msg = "今日对话额度已用完，明日 0 点恢复，如需加急请联系管理员"
+                if not stream:
+                    return JSONResponse(status_code=429, content={
+                        "error": {"code": "quota_exceeded", "message": msg, "type": "quota_error"}})
+                qid = f"chatcmpl-{uuid.uuid4().hex[:20]}"
 
-            async def quota_gen():
-                yield _sse_packet({"id": qid, "type": "error", "data": {"code": "quota_exceeded", "message": msg}})
-                yield _sse_packet({"id": qid, "type": "done", "usage": {"prompt_tokens": 0, "completion_tokens": 0}, "msg_id": qid})
-                yield "data: [DONE]\n\n"
+                async def quota_gen():
+                    yield _sse_packet({"id": qid, "type": "error", "data": {"code": "quota_exceeded", "message": msg}})
+                    yield _sse_packet({"id": qid, "type": "done", "usage": {"prompt_tokens": 0, "completion_tokens": 0}, "msg_id": qid})
+                    yield "data: [DONE]\n\n"
 
-            return StreamingResponse(quota_gen(), media_type="text/event-stream", headers={
-                "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no",
-            })
+                return StreamingResponse(quota_gen(), media_type="text/event-stream", headers={
+                    "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no",
+                })
+    except Exception as e:
+        logger.warning("quota precheck failed, fail-open: %s", e)
 
     if not stream:
         try:

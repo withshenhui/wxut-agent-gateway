@@ -115,15 +115,21 @@ def load_quota_config():
     if _quota_cached is not None and (time.time() - _quota_cached_at) <= 60:
         return _quota_cached
     raw = None
+    conn = None
     try:
         conn = _mysql_conn()
         with conn.cursor() as cur:
             cur.execute("SELECT config_value FROM sys_config WHERE config_key='llm.quota'")
             row = cur.fetchone()
             raw = row[0] if row else None
-        conn.close()
     except Exception as e:
         print(f"[dbconfig] quota config read failed, fail-open: {e}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     _quota_cached = parse_quota_config(raw)
     _quota_cached_at = time.time()
     return _quota_cached
