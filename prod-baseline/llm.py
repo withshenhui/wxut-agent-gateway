@@ -34,6 +34,11 @@ def reset_cache():
     _cached = None
 
 
+def est_tokens(s):
+    """上游不回 usage 时的兜底估算：字符数 × 1.2（与后端/前端 ctxLimit 同口径）。"""
+    return round(len(s or "") * 1.2)
+
+
 async def chat(messages, tools=None, tool_choice="auto"):
     """向模型发起一次 chat，返回 (role, content)。流式工具调用未启用。"""
     cfg = _cfg()
@@ -56,7 +61,7 @@ async def chat(messages, tools=None, tool_choice="auto"):
     return data, choice
 
 
-async def _chat_stream_once(messages, tools, tool_choice):
+async def _chat_stream_once(messages, tools, tool_choice, usage_out=None):
     """单次上游流式 chat，产出最终回答文本（生成器）。"""
     cfg = _cfg()
     base_url = cfg["base_url"] or BASE_URL
@@ -67,6 +72,7 @@ async def _chat_stream_once(messages, tools, tool_choice):
         "Content-Type": "application/json",
     }
     body = {"model": model, "messages": messages, "stream": True}
+    body["stream_options"] = {"include_usage": True}
     if tools:
         body["tools"] = tools
         body["tool_choice"] = tool_choice
@@ -85,6 +91,10 @@ async def _chat_stream_once(messages, tools, tool_choice):
                     evt = json.loads(payload)
                 except json.JSONDecodeError:
                     continue
+                u = evt.get("usage")
+                if u and usage_out is not None:
+                    usage_out["prompt_tokens"] = int(u.get("prompt_tokens") or 0)
+                    usage_out["completion_tokens"] = int(u.get("completion_tokens") or 0)
                 choices = evt.get("choices") or []
                 if not choices:
                     continue
@@ -94,7 +104,7 @@ async def _chat_stream_once(messages, tools, tool_choice):
                     yield content
 
 
-async def chat_stream(messages, tools=None, tool_choice="auto"):
+async def chat_stream(messages, tools=None, tool_choice="auto", usage_out=None):
     """向模型发起流式 chat，逐 token 产出最终回答文本（生成器）。
 
     仅用于最终回答轮。若模型返回 tool_calls（带工具场景理论不会走到这里），
@@ -102,9 +112,9 @@ async def chat_stream(messages, tools=None, tool_choice="auto"):
     保证前端总能收到内容而非空白。
     """
     try:
-        async for chunk in _chat_stream_once(messages, tools, tool_choice):
+        async for chunk in _chat_stream_once(messages, tools, tool_choice, usage_out=usage_out):
             yield chunk
     except Exception:
         # 首次中断：重试一次（新连接），仍失败则向上抛，由调用方转成错误提示
-        async for chunk in _chat_stream_once(messages, tools, tool_choice):
+        async for chunk in _chat_stream_once(messages, tools, tool_choice, usage_out=usage_out):
             yield chunk

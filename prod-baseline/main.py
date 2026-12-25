@@ -144,10 +144,17 @@ async def _run_agent(model: str, messages, tools=None, on_tool=None):
             # 最终回答轮：流式收集全文（对外非流式返回，无逐 token 回调）；上游偶发空流时重试一次
             for _ in range(2):
                 parts = []
-                async for raw in llm.chat_stream(msgs, tools=None):
+                final_usage = {}
+                async for raw in llm.chat_stream(msgs, tools=None, usage_out=final_usage):
                     parts.append(raw)
                 if parts:
-                    return "".join(parts), {"prompt_tokens": total_prompt, "completion_tokens": total_completion}
+                    text = "".join(parts)
+                    fp = final_usage.get("prompt_tokens", 0)
+                    fc = final_usage.get("completion_tokens", 0)
+                    if fp == 0 and fc == 0:
+                        fp = llm.est_tokens("".join(str(m.get("content") or "") for m in msgs))
+                        fc = llm.est_tokens(text)
+                    return text, {"prompt_tokens": total_prompt + fp, "completion_tokens": total_completion + fc}
             fallback = "（本次查询模型未返回内容，请重试一次）"
             return fallback, {"prompt_tokens": total_prompt, "completion_tokens": total_completion}
 
@@ -215,12 +222,19 @@ async def _run_agent_stream(model: str, messages, tools=None, on_tool=None, on_t
             # 最终回答轮：真流式逐 token 转发；上游偶发空流时重试一次，仍空则给前端可见提示
             for _ in range(2):
                 parts = []
-                async for raw in llm.chat_stream(msgs, tools=None):
+                final_usage = {}
+                async for raw in llm.chat_stream(msgs, tools=None, usage_out=final_usage):
                     parts.append(raw)
                     if on_text:
                         await on_text(raw)
                 if parts:
-                    return "".join(parts), {"prompt_tokens": total_prompt, "completion_tokens": total_completion}
+                    text = "".join(parts)
+                    fp = final_usage.get("prompt_tokens", 0)
+                    fc = final_usage.get("completion_tokens", 0)
+                    if fp == 0 and fc == 0:
+                        fp = llm.est_tokens("".join(str(m.get("content") or "") for m in msgs))
+                        fc = llm.est_tokens(text)
+                    return text, {"prompt_tokens": total_prompt + fp, "completion_tokens": total_completion + fc}
             fallback = "（本次查询模型未返回内容，请重试一次）"
             if on_text:
                 await on_text(fallback)
@@ -243,6 +257,20 @@ async def _run_agent_stream(model: str, messages, tools=None, on_tool=None, on_t
 def _sse_packet(data: dict) -> str:
     """把数据包编码成一条 SSE data 行。"""
     return f"data: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+
+async def _record_quota(uid, usage):
+    """token 记账（enabled=false 也记）；失败只记日志，绝不影响回答。"""
+    if uid is None:
+        return
+    p = int(usage.get("prompt_tokens") or 0)
+    c = int(usage.get("completion_tokens") or 0)
+    if p + c <= 0:
+        return
+    try:
+        await asyncio.to_thread(dbconfig.record_usage, uid, p, c)
+    except Exception as e:
+        logger.warning("quota record failed: %s", e)
 
 
 
@@ -280,6 +308,37 @@ async def chat_completions(request: Request):
     tools = None if strip_tools else (body.get("tools") or default_tools)
     stream = bool(body.get("stream", False))
 
+    # ---- 每日 token 配额（2026-12-25）：本机 MySQL 预检 + 记账，fail-open ----
+    uid = claims.get("sub")
+    try:
+        uid = int(uid) if uid is not None else None
+    except (TypeError, ValueError):
+        uid = None
+    quota_cfg = dbconfig.load_quota_config()
+    if uid is not None and quota_cfg["enabled"]:
+        limit = dbconfig.quota_limit_for(quota_cfg, claims.get("role", "user"))
+        used = 0
+        if limit >= 0:
+            try:
+                used = dbconfig.today_usage(uid)
+            except Exception as e:
+                logger.warning("quota check failed, fail-open: %s", e)
+        if limit >= 0 and used >= limit:
+            msg = "今日对话额度已用完，明日 0 点恢复，如需加急请联系管理员"
+            if not stream:
+                return JSONResponse(status_code=429, content={
+                    "error": {"code": "quota_exceeded", "message": msg, "type": "quota_error"}})
+            qid = f"chatcmpl-{uuid.uuid4().hex[:20]}"
+
+            async def quota_gen():
+                yield _sse_packet({"id": qid, "type": "error", "data": {"code": "quota_exceeded", "message": msg}})
+                yield _sse_packet({"id": qid, "type": "done", "usage": {"prompt_tokens": 0, "completion_tokens": 0}, "msg_id": qid})
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(quota_gen(), media_type="text/event-stream", headers={
+                "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no",
+            })
+
     if not stream:
         try:
             content, usage = await _run_agent(base_model, messages, tools)
@@ -287,6 +346,7 @@ async def chat_completions(request: Request):
             logger.exception("chat_completions failed")
             content = f"（查询网关发生错误：{e}）"
             usage = {"prompt_tokens": 0, "completion_tokens": 0}
+        await _record_quota(uid, usage)
         return {
             "id": f"chatcmpl-{uuid.uuid4().hex[:20]}",
             "object": "chat.completion",
@@ -317,6 +377,7 @@ async def chat_completions(request: Request):
                 content = f"（查询网关发生错误：{e}）"
                 usage = {"prompt_tokens": 0, "completion_tokens": 0}
                 await q.put(_sse_packet({"id": cid0, "type": "text", "data": content}))
+            await _record_quota(uid, usage)
             await q.put(_sse_packet({"id": cid0, "type": "done", "usage": usage, "msg_id": cid0}))
             await q.put("data: [DONE]\n\n")
             await q.put(None)  # 结束信号

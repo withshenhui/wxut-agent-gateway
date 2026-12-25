@@ -7,7 +7,9 @@
 
 读取优先级：.env 环境变量 > MySQL sys_config（环境变量优先，便于本地覆盖）。
 """
+import json
 import os
+import time
 
 import pymysql
 
@@ -68,6 +70,98 @@ def save_llm_config(base_url, api_key, model):
                     "ON DUPLICATE KEY UPDATE config_value=VALUES(config_value), description=VALUES(description)",
                     (key, value, desc),
                 )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---- 对话 token 每日配额（2026-12-25，与后端 QuotaService 同口径）----
+
+QUOTA_DEFAULT = {
+    "enabled": False,
+    "daily": {"user": 50000, "college_admin": 100000, "leader": 200000, "admin": -1},
+    "default": 50000,
+}
+
+_quota_cached = None
+_quota_cached_at = 0.0
+
+
+def parse_quota_config(raw):
+    """解析 llm.quota JSON；缺失/损坏 → disabled + 默认值（纯函数，可测）。"""
+    try:
+        cfg = json.loads(raw) if raw else {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except Exception:
+        cfg = {}
+    out = {"enabled": bool(cfg.get("enabled", False)), "daily": dict(QUOTA_DEFAULT["daily"]),
+           "default": QUOTA_DEFAULT["default"]}
+    for k, v in (cfg.get("daily") or {}).items():
+        try:
+            out["daily"][k] = int(v)
+        except (TypeError, ValueError):
+            pass
+    try:
+        out["default"] = int(cfg.get("default", QUOTA_DEFAULT["default"]))
+    except (TypeError, ValueError):
+        pass
+    return out
+
+
+def load_quota_config():
+    """读 sys_config llm.quota（TTL ≤60s，同 llm 配置范式）；任何异常 → disabled（fail-open）。"""
+    global _quota_cached, _quota_cached_at
+    if _quota_cached is not None and (time.time() - _quota_cached_at) <= 60:
+        return _quota_cached
+    raw = None
+    try:
+        conn = _mysql_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT config_value FROM sys_config WHERE config_key='llm.quota'")
+            row = cur.fetchone()
+            raw = row[0] if row else None
+        conn.close()
+    except Exception as e:
+        print(f"[dbconfig] quota config read failed, fail-open: {e}")
+    _quota_cached = parse_quota_config(raw)
+    _quota_cached_at = time.time()
+    return _quota_cached
+
+
+def quota_limit_for(cfg, role):
+    """角色每日上限；无匹配取 default；-1 = 不限。"""
+    return int(cfg["daily"].get(role or "", cfg["default"]))
+
+
+def today_usage(user_id):
+    """今日已用 total_tokens（MySQL CURDATE() 唯一时钟）；无行 0。"""
+    conn = _mysql_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT total_tokens FROM llm_usage_daily WHERE user_id=%s AND stat_date=CURDATE()",
+                (user_id,),
+            )
+            row = cur.fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
+
+
+def record_usage(user_id, prompt, completion):
+    """原子累加记账（与后端同一张表同一 upsert；enabled=false 也记）。"""
+    conn = _mysql_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO llm_usage_daily (user_id, stat_date, prompt_tokens, completion_tokens, total_tokens, requests) "
+                "VALUES (%s, CURDATE(), %s, %s, %s, 1) "
+                "ON DUPLICATE KEY UPDATE prompt_tokens=prompt_tokens+VALUES(prompt_tokens), "
+                "completion_tokens=completion_tokens+VALUES(completion_tokens), "
+                "total_tokens=total_tokens+VALUES(total_tokens), requests=requests+1",
+                (user_id, prompt, completion, prompt + completion),
+            )
         conn.commit()
     finally:
         conn.close()
